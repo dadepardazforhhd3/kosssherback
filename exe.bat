@@ -1,3 +1,182 @@
+@echo off
+setlocal enabledelayedexpansion
+
+:: =========================================================
+::  PATH FROM ARGUMENT (first arg) — default if not given
+:: =========================================================
+set "PY_DIR=%~1"
+if "%PY_DIR%"=="" set "PY_DIR=%~dp0python_portable"
+
+:: =========================================================
+::  FIXED
+:: =========================================================
+set "PY_VER=3.11.9"
+set "ARCH=amd64"
+set "PY_EXE=%PY_DIR%\python.exe"
+set "PY_ZIP=%PY_DIR%\python_embed.zip"
+set "GET_PIP=%PY_DIR%\get-pip.py"
+set "TMP_SCRIPT=%TEMP%\user_script_%~n0.py"
+set "PY_URL=https://www.python.org/ftp/python/%PY_VER%/python-%PY_VER%-embed-%ARCH%.zip"
+set "PIP_URL=https://bootstrap.pypa.io/get-pip.py"
+set "HIDE_PYTHON=1"
+
+set HTTP_PROXY=
+set HTTPS_PROXY=
+set ALL_PROXY=
+
+echo Portable Python folder: %PY_DIR%
+echo.
+
+:: =========================================================
+::  STEP 0: Create folder — fail clearly if drive isn't writable
+:: =========================================================
+if not exist "%PY_DIR%" (
+    mkdir "%PY_DIR%" 2>nul
+)
+if not exist "%PY_DIR%" (
+    echo ============================================================
+    echo ERROR: Cannot create folder: "%PY_DIR%"
+    echo ============================================================
+    echo.
+    echo Possible reasons:
+    echo   - Drive does not exist
+    echo   - Drive is a CD-ROM with no disc
+    echo   - USB / network drive not connected
+    echo   - No write permission
+    echo.
+    echo Available drives on this system:
+    wmic logicaldisk get deviceid,description 2>nul
+    echo.
+    echo Fix: pass a path on a writable disk, e.g.:
+    echo   run_portable_python.bat "C:\Users\%USERNAME%\py_portable"
+    pause
+    exit /b 1
+)
+
+if "%HIDE_PYTHON%"=="1" attrib +h "%PY_DIR%" >nul 2>&1
+
+:: =========================================================
+::  STEP 1: Download Python
+:: =========================================================
+if exist "%PY_EXE%" (
+    echo [1/5] Python embeddable already present.
+    goto :after_python
+)
+
+echo [1/5] Downloading Python...
+curl -L -o "%PY_ZIP%" "%PY_URL%"
+if errorlevel 1 (
+    echo     curl failed, trying PowerShell...
+    powershell -NoProfile -Command ^
+      "$ProgressPreference='SilentlyContinue'; try { Invoke-WebRequest -Uri '%PY_URL%' -OutFile '%PY_ZIP%' -UseBasicParsing } catch { Write-Host $_.Exception.Message; exit 1 }"
+    if errorlevel 1 (
+        echo.
+        echo ERROR: Download failed. URL: %PY_URL%
+        echo Fix: download it manually and save as: %PY_ZIP%
+        pause
+        exit /b 1
+    )
+)
+
+echo [2/5] Extracting...
+tar -xf "%PY_ZIP%" -C "%PY_DIR%" 2>nul || powershell -NoProfile -Command "Expand-Archive -Path '%PY_ZIP%' -DestinationPath '%PY_DIR%' -Force"
+if errorlevel 1 (
+    echo ERROR: extraction failed.
+    pause
+    exit /b 1
+)
+del "%PY_ZIP%" 2>nul
+
+:after_python
+
+:: =========================================================
+::  STEP 2: Configure _pth
+:: =========================================================
+echo [2/5] Configuring _pth...
+for %%f in ("%PY_DIR%\python*._pth") do (
+    powershell -NoProfile -Command ^
+      "(Get-Content '%%f') -replace '^#import site','import site' | Set-Content '%%f'"
+)
+if not exist "%PY_DIR%\Lib\site-packages" mkdir "%PY_DIR%\Lib\site-packages"
+if not exist "%PY_DIR%\DLLs" mkdir "%PY_DIR%\DLLs"
+
+:: =========================================================
+::  STEP 3: pip (only if requirements.txt exists)
+:: =========================================================
+if exist "%PY_DIR%\Scripts\pip.exe" (
+    echo [3/5] pip already installed.
+    goto :after_pip
+)
+
+if not exist "%~dp0requirements.txt" (
+    echo [3/5] No requirements.txt, skipping pip.
+    goto :after_pip
+)
+
+echo [3/5] Installing pip...
+curl -L -o "%GET_PIP%" "%PIP_URL%"
+if errorlevel 1 (
+    powershell -NoProfile -Command ^
+      "try { Invoke-WebRequest '%PIP_URL%' -OutFile '%GET_PIP%' -UseBasicParsing } catch { exit 1 }"
+    if errorlevel 1 (
+        echo WARNING: pip download failed.
+        goto :after_pip
+    )
+)
+if exist "%GET_PIP%" (
+    "%PY_EXE%" "%GET_PIP%" --no-warn-script-location
+    del "%GET_PIP%" 2>nul
+)
+
+:after_pip
+
+:: =========================================================
+::  STEP 4: requirements.txt
+:: =========================================================
+if exist "%~dp0requirements.txt" (
+    if exist "%PY_DIR%\Scripts\pip.exe" (
+        echo [4/5] Installing requirements...
+        "%PY_DIR%\Scripts\pip.exe" install -r "%~dp0requirements.txt"
+    )
+) else (
+    echo [4/5] No requirements.txt, skipping.
+)
+
+:: =========================================================
+::  STEP 5: Extract embedded code and run
+:: =========================================================
+echo [5/5] Extracting embedded Python code...
+powershell -NoProfile -Command ^
+  "$c = Get-Content '%~f0' -Encoding UTF8; $s = ($c | Select-String '^::PYTHON_START$').LineNumber; $e = ($c | Select-String '^::PYTHON_END$').LineNumber; if (-not $s -or -not $e) { exit 2 }; $c[($s)..($e-2)] | Set-Content '%TMP_SCRIPT%' -Encoding UTF8"
+
+if not exist "%TMP_SCRIPT%" (
+    echo ERROR: could not extract embedded code.
+    pause
+    exit /b 1
+)
+
+echo.
+echo ============================================================
+"%PY_EXE%" "%TMP_SCRIPT%"
+set "RC=%ERRORLEVEL%"
+echo ============================================================
+echo Exit code: %RC%
+
+:: =========================================================
+::  STEP 6: Cleanup
+:: =========================================================
+if "%HIDE_PYTHON%"=="1" attrib +h "%PY_DIR%" >nul 2>&1
+if exist "%TMP_SCRIPT%" del "%TMP_SCRIPT%" 2>nul
+
+echo.
+pause
+exit /b %RC%
+
+:: =========================================================
+::  EMBEDDED PYTHON CODE
+:: =========================================================
+::PYTHON_START
+# -*- coding: utf-8 -*-
 import ctypes, sys, platform, os, struct, time, random
 
 # ============ CONFIG (Phase 5 A/B — یک متغیر در هر ران) ============
@@ -391,3 +570,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+::PYTHON_END
